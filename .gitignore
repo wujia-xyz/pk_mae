@@ -1,0 +1,9 @@
+data/
+*.nii.gz
+*.pth
+__pycache__/
+*.pyc
+outputs/
+downloads/
+.git/
+BreastDCEDL/.git/
