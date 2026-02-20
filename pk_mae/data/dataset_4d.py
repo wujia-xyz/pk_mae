@@ -274,9 +274,9 @@ class BreastDCE4DDataset(Dataset):
         xy_spacing = float(row["xy_spacing"])
         slice_thick = float(row["slice_thick"])
 
-        processed = []
+        # 1. Crop ROI with padding for all timepoints
+        cropped_vols = []
         for vol in volumes:
-            # 1. Crop ROI with padding
             cropped = _crop_roi(
                 vol, sraw, eraw, scol, ecol,
                 mask_start, mask_end,
@@ -284,17 +284,25 @@ class BreastDCE4DDataset(Dataset):
                 xy_spacing=xy_spacing,
                 slice_thick=slice_thick,
             )
-            # 2. Z-score normalise
-            cropped = _zscore_normalize(cropped)
-            # 3. Resize to uniform grid
-            cropped = _resize_volume(
+            cropped_vols.append(cropped)
+
+        # 2. Joint Z-score normalisation across all timepoints
+        #    (preserves inter-timepoint contrast for PK dynamics)
+        all_voxels = np.concatenate([v.ravel() for v in cropped_vols])
+        mean = float(all_voxels.mean())
+        std = float(all_voxels.std())
+        cropped_vols = [(v - mean) / (std + 1e-8) for v in cropped_vols]
+
+        # 3. Resize to uniform grid
+        processed = []
+        for cropped in cropped_vols:
+            resized = _resize_volume(
                 cropped,
                 target_d=self.cfg.target_d,
                 target_h=self.cfg.target_h,
                 target_w=self.cfg.target_w,
             )
-            # Shape: (D, H, W) -> add channel dim -> (1, D, H, W)
-            processed.append(cropped)
+            processed.append(resized)
 
         # Stack along T: list of (D,H,W) -> (T=3, 1, D, H, W)
         stacked = np.stack(processed, axis=0)[:, np.newaxis, ...]
