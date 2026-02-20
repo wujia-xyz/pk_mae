@@ -319,4 +319,5 @@ class BreastDCE4DDataset(Dataset):
         else:
             label = int(pcr)
 
-        return {"volume": tensor, "label": label, "pid": pid}
+        acq_times = torch.tensor(acq_indices, dtype=torch.float32)  # (3,) e.g., [0, 2, 6]
+        return {"volume": tensor, "label": label, "pid": pid, "acq_times": acq_times}

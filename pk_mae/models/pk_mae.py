@@ -19,8 +19,8 @@ from torch import Tensor
 from timm.models.vision_transformer import Block
 import pytorch_lightning as pl
 
-from pk_mae.models.vit_3d import ViT3DEncoder, build_4d_sinusoidal_pos_embed
-from pk_mae.models.pk_masking import generate_pk_mask, get_mask_strategy
+from pk_mae.models.vit_3d import ViT3DEncoder, build_4d_sinusoidal_pos_embed, build_physics_aware_pos_embed
+from pk_mae.models.pk_masking import generate_pk_mask, get_mask_strategy, generate_pk_guided_mask
 
 
 class PKMAE(pl.LightningModule):
@@ -63,6 +63,15 @@ class PKMAE(pl.LightningModule):
         mask_strategy: str = "pk_default",
         # Loss
         lambda_t2: float = 2.0,
+        lambda_pk: float = 0.0,
+        # PK-guided masking
+        use_pk_guided_mask: bool = False,
+        pk_guided_base_ratio: float = 0.5,
+        pk_guided_high_var_ratio: float = 0.90,
+        pk_guided_var_percentile: float = 0.7,
+        # Factorized attention & physics-aware PE
+        factorized: bool = False,
+        time_values: Optional[Tuple[float, ...]] = None,
         # Optimizer
         lr: float = 1.5e-4,
         weight_decay: float = 0.05,
@@ -78,7 +87,12 @@ class PKMAE(pl.LightningModule):
         self.tubelet_size = tubelet_size
         self.in_chans = in_chans
         self.lambda_t2 = lambda_t2
+        self.lambda_pk = lambda_pk
         self.mask_strategy = mask_strategy
+        self.use_pk_guided_mask = use_pk_guided_mask
+        self.pk_guided_base_ratio = pk_guided_base_ratio
+        self.pk_guided_high_var_ratio = pk_guided_high_var_ratio
+        self.pk_guided_var_percentile = pk_guided_var_percentile
 
         # Derived grid sizes
         D, H, W = img_size
@@ -101,6 +115,8 @@ class PKMAE(pl.LightningModule):
             num_heads=encoder_num_heads,
             mlp_ratio=encoder_mlp_ratio,
             drop_rate=encoder_drop_rate,
+            factorized=factorized,
+            time_values=time_values,
         )
 
         # --- Decoder ---
@@ -110,10 +126,16 @@ class PKMAE(pl.LightningModule):
         self.mask_token = nn.Parameter(torch.zeros(1, 1, decoder_embed_dim))
         nn.init.normal_(self.mask_token, std=0.02)
 
-        # Decoder positional encoding (separate sinusoidal)
-        decoder_pos_embed = build_4d_sinusoidal_pos_embed(
-            num_frames, self.grid_d, self.grid_h, self.grid_w, decoder_embed_dim,
-        )
+        # Decoder positional encoding (physics-aware or standard sinusoidal)
+        if time_values is not None:
+            decoder_pos_embed = build_physics_aware_pos_embed(
+                torch.tensor(time_values),
+                self.grid_d, self.grid_h, self.grid_w, decoder_embed_dim,
+            )
+        else:
+            decoder_pos_embed = build_4d_sinusoidal_pos_embed(
+                num_frames, self.grid_d, self.grid_h, self.grid_w, decoder_embed_dim,
+            )
         self.register_buffer("decoder_pos_embed", decoder_pos_embed)
 
         # Decoder transformer blocks
@@ -192,6 +214,51 @@ class PKMAE(pl.LightningModule):
         return x
 
     # ------------------------------------------------------------------
+    # PK feature computation
+    # ------------------------------------------------------------------
+
+    def compute_pk_features(self, x: Tensor) -> Tensor:
+        """Compute semi-quantitative PK features from 3-timepoint DCE-MRI.
+
+        Parameters
+        ----------
+        x : (B, T=3, C, D, H, W) or patchified (B, T*N, patch_pixels)
+
+        Returns
+        -------
+        pk_features : (B, N, 3) -- ER, WR, SER per spatial patch
+        """
+        # If input is volume, patchify first
+        if x.dim() == 6:
+            patches = self.patchify(x)  # (B, T*N, P)
+        else:
+            patches = x
+
+        B = patches.shape[0]
+        N = self.patches_per_frame
+        T = self.num_frames
+
+        # Reshape to (B, T, N, P) and compute mean intensity per patch
+        patches = patches.reshape(B, T, N, -1)
+        S = patches.mean(dim=-1)  # (B, T, N) -- mean intensity per patch per frame
+
+        S0 = S[:, 0]  # (B, N) pre-contrast
+        S1 = S[:, 1]  # (B, N) early enhancement
+        S2 = S[:, 2]  # (B, N) late enhancement
+
+        eps = 1e-6
+        ER = (S1 - S0) / (S0.abs() + eps)       # Enhancement Ratio
+        WR = (S1 - S2) / (S1.abs() + eps)       # Washout Ratio
+        SER = (S1 - S0) / (S2 - S0 + eps)       # Signal Enhancement Ratio
+
+        # Clamp to avoid extreme values
+        ER = ER.clamp(-10, 10)
+        WR = WR.clamp(-10, 10)
+        SER = SER.clamp(-10, 10)
+
+        return torch.stack([ER, WR, SER], dim=-1)  # (B, N, 3)
+
+    # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
 
@@ -259,18 +326,31 @@ class PKMAE(pl.LightningModule):
         """
         B = x.shape[0]
 
-        # Get mask ratios from strategy
-        if mask_ratios is None:
-            mask_ratios = get_mask_strategy(self.mask_strategy)
+        # Choose masking strategy
+        if self.use_pk_guided_mask:
+            patch_values = self.patchify(x)
+            mask, ids_keep, ids_restore = generate_pk_guided_mask(
+                batch_size=B,
+                patch_values=patch_values,
+                num_patches_per_frame=self.patches_per_frame,
+                num_frames=self.num_frames,
+                base_ratio=self.pk_guided_base_ratio,
+                high_var_ratio=self.pk_guided_high_var_ratio,
+                var_percentile=self.pk_guided_var_percentile,
+                device=x.device,
+            )
+        else:
+            # Original fixed-ratio masking
+            if mask_ratios is None:
+                mask_ratios = get_mask_strategy(self.mask_strategy)
 
-        # Generate PK mask
-        mask, ids_keep, ids_restore = generate_pk_mask(
-            batch_size=B,
-            num_patches_per_frame=self.patches_per_frame,
-            num_frames=self.num_frames,
-            mask_ratios=mask_ratios,
-            device=x.device,
-        )
+            mask, ids_keep, ids_restore = generate_pk_mask(
+                batch_size=B,
+                num_patches_per_frame=self.patches_per_frame,
+                num_frames=self.num_frames,
+                mask_ratios=mask_ratios,
+                device=x.device,
+            )
 
         # Encode visible tokens
         latent = self.encoder.forward_encoder(x, ids_keep)
@@ -281,10 +361,25 @@ class PKMAE(pl.LightningModule):
         # Reconstruction target
         target = self.patchify(x)
 
-        # Compute loss
-        loss, loss_dict = self.compute_loss(pred, target, mask)
+        # Compute reconstruction loss
+        recon_loss, loss_dict = self.compute_loss(pred, target, mask)
 
-        return loss, pred, mask, loss_dict
+        # PK-Consistency loss
+        if self.lambda_pk > 0:
+            pk_orig = self.compute_pk_features(target)   # (B, N, 3)
+            pk_recon = self.compute_pk_features(pred)     # (B, N, 3)
+            # Only compute on masked patches (where reconstruction happened)
+            spatial_mask = mask[:, :self.patches_per_frame].float()  # (B, N)
+            pk_loss = ((pk_orig - pk_recon) ** 2).mean(dim=-1)  # (B, N)
+            pk_loss = (pk_loss * spatial_mask).sum() / spatial_mask.sum().clamp(min=1)
+            loss_dict["loss_pk"] = pk_loss
+        else:
+            pk_loss = torch.tensor(0.0, device=x.device)
+            loss_dict["loss_pk"] = pk_loss
+
+        total_loss = recon_loss + self.lambda_pk * pk_loss
+
+        return total_loss, pred, mask, loss_dict
 
     # ------------------------------------------------------------------
     # Loss
@@ -335,6 +430,7 @@ class PKMAE(pl.LightningModule):
         self.log("train/loss", loss, prog_bar=True, sync_dist=True)
         self.log("train/loss_t01", loss_dict["loss_t01"], sync_dist=True)
         self.log("train/loss_t2", loss_dict["loss_t2"], sync_dist=True)
+        self.log("train/loss_pk", loss_dict["loss_pk"], sync_dist=True)
         return loss
 
     def validation_step(self, batch: Dict[str, Any], batch_idx: int) -> Tensor:
@@ -344,6 +440,7 @@ class PKMAE(pl.LightningModule):
         self.log("val/loss", loss, prog_bar=True, sync_dist=True)
         self.log("val/loss_t01", loss_dict["loss_t01"], sync_dist=True)
         self.log("val/loss_t2", loss_dict["loss_t2"], sync_dist=True)
+        self.log("val/loss_pk", loss_dict["loss_pk"], sync_dist=True)
         return loss
 
     def configure_optimizers(self) -> Dict[str, Any]:
