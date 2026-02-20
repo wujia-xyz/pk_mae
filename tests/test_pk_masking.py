@@ -18,6 +18,9 @@ N = 576         # patches per frame  (4*12*12)
 T = 3           # frames
 TN = T * N      # total patches
 
+# Strategies that return a mask_ratios tuple (exclude special entries like pk_guided)
+RATIO_STRATEGIES = [k for k, v in STRATEGIES.items() if v is not None]
+
 
 # ── get_mask_strategy ─────────────────────────────────────────────────────
 
@@ -34,7 +37,7 @@ class TestGetMaskStrategy:
 # ── generate_pk_mask  ─────────────────────────────────────────────────────
 
 class TestGeneratePkMask:
-    @pytest.mark.parametrize("name", list(STRATEGIES.keys()))
+    @pytest.mark.parametrize("name", RATIO_STRATEGIES)
     def test_output_shapes(self, name):
         ratios = get_mask_strategy(name)
         mask, ids_keep, ids_restore = generate_pk_mask(
@@ -48,7 +51,7 @@ class TestGeneratePkMask:
         )
         assert ids_keep.shape == (B, expected_visible)
 
-    @pytest.mark.parametrize("name", list(STRATEGIES.keys()))
+    @pytest.mark.parametrize("name", RATIO_STRATEGIES)
     def test_mask_ratios_approx(self, name):
         ratios = get_mask_strategy(name)
         mask, _, _ = generate_pk_mask(B, N, T, ratios, device=DEVICE)
