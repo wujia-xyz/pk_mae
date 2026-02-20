@@ -1,0 +1,37 @@
+data:
+  csv_path: BreastDCEDL/BreastDCEDL_metadata_min_crop.csv
+  data_root: data
+  batch_size: 4
+  num_workers: 4
+  target_size: [32, 96, 96]
+  padding_mm: 15.0
+
+model:
+  encoder:
+    embed_dim: 384
+    depth: 12
+    num_heads: 6
+    mlp_ratio: 4.0
+  decoder:
+    embed_dim: 192
+    depth: 4
+    num_heads: 3
+  tubelet_size: [8, 8, 8]
+  mask_strategy: pk_default
+  lambda_t2: 2.0
+
+optimizer:
+  lr: 1.5e-4
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+
+scheduler:
+  warmup_epochs: 10
+  min_lr: 1.0e-6
+
+training:
+  max_epochs: 200
+  precision: 16-mixed
+  gradient_clip_val: 1.0
+  seed: 42
+  accumulate_grad_batches: 8

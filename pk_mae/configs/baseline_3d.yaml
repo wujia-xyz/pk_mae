@@ -1,0 +1,26 @@
+data:
+  csv_path: BreastDCEDL/BreastDCEDL_metadata_min_crop.csv
+  data_root: data
+  batch_size: 8
+  num_workers: 4
+  target_size: [32, 96, 96]
+  padding_mm: 15.0
+
+optimizer:
+  lr: 1.0e-3
+  weight_decay: 0.01
+
+scheduler:
+  T_max: 100
+  eta_min: 1.0e-6
+
+loss:
+  alpha: 0.7
+  gamma: 2.0
+
+training:
+  max_epochs: 100
+  precision: 16-mixed
+  gradient_clip_val: 1.0
+  seed: 42
+  patience: 20
